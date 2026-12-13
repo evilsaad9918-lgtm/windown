@@ -1,0 +1,1697 @@
+name: akash
+
+on:
+ workflow_dispatch:
+  inputs:
+   reset_apps:
+    description: "Saved installed apps delete karke fresh Windows se shuru"
+    type: boolean
+    default: false
+
+permissions:
+ contents: write
+ actions: write
+
+# Naya run tab tak wait kare jab tak purana run apna Final Save pura na kar le
+concurrency:
+ group: akash
+ cancel-in-progress: false
+
+jobs:
+ secure-rdp:
+  runs-on: windows-11-arm
+  timeout-minutes: 360
+  defaults:
+   run:
+    shell: pwsh
+  env:
+   GH_TOKEN: ${{ github.token }}
+   RDP_USER: EVIL
+   RDP_PASS: "1"
+   RESET_APPS: ${{ inputs.reset_apps }}
+   TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+   TS_TAGS: "tag:rdp"
+
+  steps:
+  - name: Record Job Start Time
+    run: |
+     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+     "JOB_START=$now" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     Write-Host "Job start: $now"
+  - name: Restore Saved Data
+    run: |
+     $ErrorActionPreference = "Continue"
+     $dir  = "C:\RDPData"
+     $repo = $env:GITHUB_REPOSITORY
+     $tar  = "$env:SystemRoot\System32\tar.exe"
+     @'
+     $ErrorActionPreference = "Continue"
+     function Get-AssetNames {
+      try { return @(gh release view rdp-data --repo $env:GITHUB_REPOSITORY --json assets -q ".assets[].name" 2>$null) } catch { return @() }
+     }
+     function Remove-Asset($n) {
+      gh release delete-asset rdp-data $n --repo $env:GITHUB_REPOSITORY --yes 2>&1 | Out-Null
+     }
+     function Split-File($file, $prefix, [long]$size) {
+      $in = [IO.File]::OpenRead($file)
+      $buf = New-Object byte[] (4MB)
+      $i = 0
+      $names = @()
+      while ($in.Position -lt $in.Length) {
+       $i++
+       $pn = "{0}.part{1:D3}" -f $prefix, $i
+       $o = [IO.File]::Create($pn)
+       [long]$written = 0
+       while ($written -lt $size -and $in.Position -lt $in.Length) {
+        $want = [int][Math]::Min([long]$buf.Length, [long]($size - $written))
+        $n = $in.Read($buf, 0, $want)
+        if ($n -le 0) { break }
+        $o.Write($buf, 0, $n)
+        $written += $n
+       }
+       $o.Close()
+       $names += $pn
+      }
+      $in.Close()
+      return $names
+     }
+     function Save-Archive($name, $baseDir, $sources, $excludes) {
+      $tar = "$env:SystemRoot\System32\tar.exe"
+      $d = "$env:TEMP\save"
+      New-Item -ItemType Directory -Force -Path $d | Out-Null
+      $f = "$d\$name"
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+      Get-ChildItem $d -Filter "$name.part*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      $a = @("-czf", $f) + @($excludes) + @("-C", $baseDir) + @($sources)
+      & $tar @a
+      if (-not (Test-Path $f)) { Write-Host "$name ban hi nahi paya"; return }
+      $len = (Get-Item $f).Length
+      $mb = [math]::Round($len / 1MB)
+      $existing = @(Get-AssetNames)
+      if ($len -le 1800MB) {
+       gh release upload rdp-data $f --repo $env:GITHUB_REPOSITORY --clobber
+       if ($LASTEXITCODE -ne 0) { Write-Host "$name upload fail"; Remove-Item $f -Force -ErrorAction SilentlyContinue; return }
+       foreach ($n in $existing) { if ($n -like "$name.part*") { Remove-Asset $n } }
+       Write-Host "[$(Get-Date)] $name saved ($mb MB)"
+      } else {
+       $parts = @(Split-File $f "$d\$name" ([long]1800MB))
+       $ok = $true
+       foreach ($p in $parts) {
+        gh release upload rdp-data $p --repo $env:GITHUB_REPOSITORY --clobber
+        if ($LASTEXITCODE -ne 0) { $ok = $false; break }
+       }
+       if ($ok) {
+        $keep = @($parts | ForEach-Object { Split-Path $_ -Leaf })
+        foreach ($n in $existing) {
+         if ($n -eq $name -or ($n -like "$name.part*" -and $keep -notcontains $n)) { Remove-Asset $n }
+        }
+        Write-Host "[$(Get-Date)] $name saved in $($parts.Count) parts ($mb MB)"
+       } else { Write-Host "$name part upload fail, purana saved rakha" }
+       foreach ($p in $parts) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+      }
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+     }
+     function Restore-Archive($name, $dest) {
+      $tar = "$env:SystemRoot\System32\tar.exe"
+      $t = $env:TEMP
+      Remove-Item "$t\$name" -Force -ErrorAction SilentlyContinue
+      Get-ChildItem $t -Filter "$name.part*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $name --dir $t --clobber 2>$null
+      if (-not (Test-Path "$t\$name")) {
+       gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern "$name.part*" --dir $t --clobber 2>$null
+       $parts = @(Get-ChildItem $t -Filter "$name.part*" -ErrorAction SilentlyContinue | Sort-Object Name)
+       if ($parts.Count -gt 0) {
+        $out = [IO.File]::Create("$t\$name")
+        foreach ($p in $parts) {
+         $in = [IO.File]::OpenRead($p.FullName)
+         $in.CopyTo($out)
+         $in.Close()
+         Remove-Item $p.FullName -Force -ErrorAction SilentlyContinue
+        }
+        $out.Close()
+       }
+      }
+      if (Test-Path "$t\$name") {
+       New-Item -ItemType Directory -Force -Path $dest | Out-Null
+       & $tar -xzf "$t\$name" -C $dest
+       Remove-Item "$t\$name" -Force -ErrorAction SilentlyContinue
+       return $true
+      }
+      return $false
+     }
+     function Get-AppSig($base, $src) {
+      $cnt = 0; $sum = [long]0; $mx = [long]0
+      foreach ($s in @($src)) {
+       $p = Join-Path $base ($s -replace '/', '\')
+       if (-not (Test-Path -LiteralPath $p)) { continue }
+       foreach ($f in @(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        if ($f.FullName -match '(?i)cache|crashpad|\\logs\\') { continue }
+        $cnt++
+        $sum += $f.Length
+        $t = $f.LastWriteTimeUtc.Ticks
+        if ($t -gt $mx) { $mx = $t }
+       }
+      }
+      return "$cnt|$sum|$mx"
+     }
+     function Save-AppArchives($prof, [switch]$SigOnly) {
+      $exApp = @(
+       "--exclude=*Cache*", "--exclude=*cache*", "--exclude=Crashpad", "--exclude=GrShaderCache", "--exclude=ShaderCache",
+       "--exclude=AppData/Local/Google/Chrome",
+       "--exclude=AppData/Local/BraveSoftware",
+       "--exclude=AppData/Local/Microsoft/Windows",
+       "--exclude=AppData/Local/Microsoft/WindowsApps",
+       "--exclude=AppData/Roaming/Microsoft/Windows",
+       "--exclude=AppData/Roaming/.minecraft/assets",
+       "--exclude=AppData/Roaming/.minecraft/libraries",
+       "--exclude=AppData/Roaming/.minecraft/runtime",
+       "--exclude=AppData/Roaming/.minecraft/logs",
+       "--exclude=AppData/Roaming/.minecraft/webcache"
+      )
+      $sd = "C:\app-sigs"
+      New-Item -ItemType Directory -Force -Path $sd | Out-Null
+      $groups = @(
+       @{ pre = "al"; rel = "AppData/Local"; skip = @("Temp", "Packages", "CrashDumps", "D3DSCache", "PeerDistRepub", "VirtualStore", "ConnectedDevices", "History", "Application Data", "Temporary Internet Files", "INetCache") },
+       @{ pre = "ar"; rel = "AppData/Roaming"; skip = @() },
+       @{ pre = "ao"; rel = "AppData/LocalLow"; skip = @() }
+      )
+      foreach ($g in $groups) {
+       $root = Join-Path $prof ($g.rel -replace '/', '\')
+       if (-not (Test-Path -LiteralPath $root)) { continue }
+       $items = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | Where-Object {
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($g.skip -notcontains $_.Name)
+       })
+       foreach ($it in $items) {
+        $src = "$($g.rel)/$($it.Name)"
+        $name = "$($g.pre)-" + ($it.Name -replace '[^A-Za-z0-9_-]', '_') + ".tgz"
+        $sig = Get-AppSig $prof @($src)
+        $sf = "$sd\$name.sig"
+        if ($SigOnly) { Set-Content -Path $sf -Value $sig -NoNewline; continue }
+        if ($sig -eq "0|0|0") { continue }
+        if ((Test-Path $sf) -and ((Get-Content $sf -Raw).Trim() -eq $sig)) { continue }
+        Save-Archive $name $prof @($src) $exApp
+        $have = @(Get-AssetNames | Where-Object { $_ -eq $name -or $_ -like "$name.part*" })
+        if ($have.Count -gt 0) { Set-Content -Path $sf -Value $sig -NoNewline }
+        else { Write-Host "$name save nahi hua, agli baar phir try hoga" }
+       }
+      }
+     }
+     function Upload-WithBackup($file) {
+      $leaf = Split-Path $file -Leaf
+      $base = [IO.Path]::GetFileNameWithoutExtension($leaf)
+      $ext  = [IO.Path]::GetExtension($leaf)
+      $bak  = "$base.bak$ext"
+      $tmp  = "$env:TEMP\bakdl"
+      New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+      Remove-Item "$tmp\$leaf", "$tmp\$bak" -Force -ErrorAction SilentlyContinue
+      gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $leaf --dir $tmp --clobber 2>$null | Out-Null
+      if ((Test-Path "$tmp\$leaf") -and ((Get-Item "$tmp\$leaf").Length -gt 0)) {
+       Rename-Item -LiteralPath "$tmp\$leaf" -NewName $bak -Force
+       gh release upload rdp-data "$tmp\$bak" --repo $env:GITHUB_REPOSITORY --clobber 2>&1 | Out-Null
+      }
+      gh release upload rdp-data $file --repo $env:GITHUB_REPOSITORY --clobber 2>&1 | Out-Null
+      return ($LASTEXITCODE -eq 0)
+     }
+     function Get-Asset($leaf, $to, [switch]$Tgz) {
+      $base = [IO.Path]::GetFileNameWithoutExtension($leaf)
+      $ext  = [IO.Path]::GetExtension($leaf)
+      foreach ($n in @($leaf, "$base.bak$ext")) {
+       $p = Join-Path $to $n
+       Remove-Item $p -Force -ErrorAction SilentlyContinue
+       gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern $n --dir $to --clobber 2>$null | Out-Null
+       if (-not (Test-Path $p) -or (Get-Item $p).Length -lt 1) { continue }
+       if ($Tgz) {
+        & "$env:SystemRoot\System32\tar.exe" -tzf $p 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host "$n kharab hai, backup try karte hain"; continue }
+       }
+       if ($n -ne $leaf) { Write-Host "$leaf nahi mila/kharab, backup $n use kiya" }
+       return $p
+      }
+      return $null
+     }
+     function Dump-Tree($path, $rel) {
+      $o = @()
+      $k = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+      if (-not $k) { return @() }
+      foreach ($n in $k.GetValueNames()) {
+       $kind = $k.GetValueKind($n).ToString()
+       $v = $k.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+       if ($kind -eq "Binary") { $v = [Convert]::ToBase64String([byte[]]$v) }
+       $o += [pscustomobject]@{ r = $rel; n = $n; k = $kind; v = $v }
+      }
+      foreach ($sk in $k.GetSubKeyNames()) { $o += @(Dump-Tree "$path\$sk" "$rel\$sk") }
+      return $o
+     }
+     '@ | Set-Content -Path "C:\persist-lib.ps1"
+     . "C:\persist-lib.ps1"
+     @'
+     function Get-TsBaseArgs {
+      # Har 'tailscale up' me YE SAARE flags dene padte hain, warna saved state par up error deta hai
+      # ("changing settings via 'tailscale up' requires mentioning all non-default flags") -> yahi Tailscale fail hone ki badi wajah thi.
+      # accept-dns/accept-routes band: warna runner ka DNS/route bigad ke job disconnect ho sakta hai.
+      $a = @("--unattended", "--hostname=akash-rdp", "--accept-dns=false", "--accept-routes=false")
+      $key = "$env:TS_AUTHKEY".Trim()
+      if ($key -like "tskey-client-*") {
+       $tags = "tag:rdp"
+       if ($env:TS_TAGS) { $tags = $env:TS_TAGS }
+       $a += "--advertise-tags=$tags"
+      }
+      return $a
+     }
+     function Invoke-TsUp([switch]$WithKey, [switch]$ForceReauth) {
+      $tsx = "$env:ProgramFiles\Tailscale\tailscale.exe"
+      if (-not (Test-Path $tsx)) { return $false }
+      $a = @("up", "--reset") + @(Get-TsBaseArgs)
+      if ($WithKey) {
+       $key = "$env:TS_AUTHKEY".Trim()
+       if (-not $key) { return $false }
+       if ($key -like "tskey-client-*" -and $key -notmatch '\?') { $key = $key + "?ephemeral=false&preauthorized=true" }
+       $a += "--auth-key=$key"
+       if ($ForceReauth) { $a += "--force-reauth" }
+      }
+      $o = "$env:TEMP\ts_up_out.txt"; $e = "$env:TEMP\ts_up_err.txt"
+      Remove-Item $o, $e -Force -ErrorAction SilentlyContinue
+      $p = Start-Process $tsx -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+      if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {} }
+      $msg = ("$(Get-Content $o -Raw -ErrorAction SilentlyContinue) $(Get-Content $e -Raw -ErrorAction SilentlyContinue)").Trim()
+      $msg = $msg -replace 'tskey-[A-Za-z0-9_\-]+[^\s]*', 'tskey-***'
+      if ($msg) { Write-Host "tailscale up output: $msg" }
+      return $true
+     }
+     function Invoke-TsAuth([switch]$Reset) {
+      if (-not $env:TS_AUTHKEY) { return $false }
+      return (Invoke-TsUp -WithKey -ForceReauth:$Reset)
+     }
+     '@ | Set-Content -Path "C:\ts-auth.ps1"
+     New-Item -ItemType Directory -Force -Path $dir | Out-Null
+     foreach ($f in "Desktop","Documents","Downloads","Pictures","Videos","Music") {
+      New-Item -ItemType Directory -Force -Path "$dir\$f" | Out-Null
+     }
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $prof = $null
+     $sid = $null
+     try {
+      $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+      $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+     } catch {}
+     if (-not $prof) { $prof = "C:\Users\$env:RDP_USER" }
+     Write-Host "Profile path: $prof"
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     try {
+      $wpDir = "C:\RDPData\wallpaper"
+      New-Item -ItemType Directory -Force -Path $wpDir | Out-Null
+      $cur = $null; $style = "10"; $tile = "0"
+      if ($sid) {
+       $hk = "Registry::HKEY_USERS\$sid\Control Panel\Desktop"
+       if (Test-Path $hk) {
+        $dp = Get-ItemProperty $hk
+        $cur = $dp.Wallpaper
+        if ($dp.WallpaperStyle) { $style = "$($dp.WallpaperStyle)" }
+        if ($dp.TileWallpaper) { $tile = "$($dp.TileWallpaper)" }
+       }
+      }
+      if (-not $cur -or -not (Test-Path $cur)) { $cur = "$prof\AppData\Roaming\Microsoft\Windows\Themes\TranscodedWallpaper" }
+      if (Test-Path $cur) {
+       $ext = [IO.Path]::GetExtension($cur); if (-not $ext) { $ext = ".jpg" }
+       $dest = "$wpDir\wall$ext"
+       if ($cur -ne $dest) {
+        Get-ChildItem $wpDir -Filter "wall.*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        Copy-Item $cur $dest -Force
+       }
+       @{ style = $style; tile = $tile } | ConvertTo-Json | Set-Content "$wpDir\settings.json"
+       Write-Host "Wallpaper saved: $cur"
+      } else { Write-Host "Wallpaper file nahi mili, purana saved wallpaper rakha" }
+     } catch { Write-Host "Wallpaper save fail: $_" }
+     try {
+      $hiv = "$env:TEMP\settings.hiv"
+      Remove-Item $hiv -Force -ErrorAction SilentlyContinue
+      if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) {
+       reg save "HKU\$sid" $hiv /y | Out-Null
+      } elseif (Test-Path "$prof\NTUSER.DAT") {
+       Copy-Item "$prof\NTUSER.DAT" $hiv -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path $hiv) {
+       if (Upload-WithBackup $hiv) { Write-Host "[$(Get-Date)] Windows settings saved" }
+       else { Write-Host "Windows settings upload fail" }
+      } else { Write-Host "Settings hive nahi bana, purana saved rakha" }
+     } catch { Write-Host "Settings save fail: $_" }
+     try {
+      $ms = "$env:TEMP\machstage"
+      Remove-Item $ms -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$ms\mach" | Out-Null
+      $mkeys = @(
+       "HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+       "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
+       "HKLM\SOFTWARE\Policies",
+       "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies"
+      )
+      $mi = 0
+      foreach ($mk in $mkeys) { $mi++; reg export $mk "$ms\mach\k$mi.reg" /y 2>&1 | Out-Null }
+      Save-Archive "machine.tgz" $ms @("mach") @()
+     } catch { Write-Host "machine settings save fail: $_" }
+     Save-Archive "data.tgz" "C:\RDPData" @(".") @()
+     # PEHLE apps (Discord etc.) save hote hain, har app ka alag chhota archive, sirf changed wale
+     try { Save-AppArchives $prof } catch { Write-Host "App archives save fail: $_" }
+     $exB = @("--exclude=*Cache*", "--exclude=*cache*", "--exclude=Crashpad", "--exclude=GrShaderCache", "--exclude=ShaderCache")
+     $browsers = @(
+      @{ n = "chrome.tgz";  p = @("AppData/Local/Google/Chrome") },
+      @{ n = "brave.tgz";   p = @("AppData/Local/BraveSoftware") },
+      @{ n = "shell.tgz";   p = @("AppData/Roaming/Microsoft/Windows/Start Menu", "AppData/Roaming/Microsoft/Windows/Themes", "AppData/Roaming/Microsoft/Windows/SendTo", "AppData/Roaming/Microsoft/Windows/Libraries", "AppData/Roaming/Microsoft/Windows/Templates", "AppData/Roaming/Microsoft/Internet Explorer/Quick Launch", "AppData/Roaming/Microsoft/Windows/PowerShell") },
+      @{ n = "fonts.tgz";   p = @("AppData/Local/Microsoft/Windows/Fonts") }
+     )
+     foreach ($b in $browsers) {
+      $have = @($b.p | Where-Object { Test-Path -LiteralPath ("$prof\" + ($_ -replace "/", "\")) })
+      if ($have.Count -gt 0) { Save-Archive $b.n $prof $have $exB }
+      else { Write-Host "$($b.n): data nahi mila, skip" }
+     }
+     $skipRoot = @("AppData", "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive", "Application Data", "Local Settings", "My Documents", "Cookies", "NetHood", "PrintHood", "Recent", "SendTo", "Start Menu", "Templates")
+     $rootItems = @(Get-ChildItem $prof -Force -ErrorAction SilentlyContinue | Where-Object {
+      -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($skipRoot -notcontains $_.Name) -and ($_.Name -notlike "NTUSER*") -and ($_.Name -notlike "ntuser*")
+     } | ForEach-Object { $_.Name })
+     if ($rootItems.Count -gt 0) { Save-Archive "profile.tgz" $prof $rootItems @("--exclude=*Cache*", "--exclude=*cache*") }
+     exit 0
+     '@ | Set-Content -Path "C:\save-data.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     try {
+      $tsDir = "$env:ProgramData\Tailscale"
+      if (-not (Test-Path "$tsDir\server-state.conf")) { Write-Host "Tailscale state file nahi mili, save skip"; exit 0 }
+      # sirf tab save karo jab Tailscale sach me Running ho (kharab/NeedsLogin state save na ho)
+      $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+      $okState = $false
+      try {
+       $stj = (cmd /c "`"$tsExe`" status --json 2>nul") | Out-String | ConvertFrom-Json
+       if ($stj.BackendState -eq "Running") { $okState = $true }
+      } catch {}
+      if (-not $okState) { Write-Host "Tailscale Running nahi hai, state save skip (purana safe rakha)"; exit 0 }
+      $sig = ""
+      try { $sig = (Get-FileHash "$tsDir\server-state.conf" -Algorithm SHA1).Hash } catch {}
+      if ($sig -and (Test-Path "C:\ts-sig.txt") -and ((Get-Content "C:\ts-sig.txt" -Raw).Trim() -eq $sig)) { exit 0 }
+      $stage = "$env:TEMP\tsstage"
+      Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$stage\Tailscale" | Out-Null
+      Get-ChildItem $tsDir -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "$stage\Tailscale\" -Force -ErrorAction SilentlyContinue }
+      if (-not (Test-Path "$stage\Tailscale\server-state.conf")) { Write-Host "Tailscale state copy nahi hui, save skip"; exit 0 }
+      $f = "$env:TEMP\tailscale-state.tgz"
+      Remove-Item $f -Force -ErrorAction SilentlyContinue
+      & "$env:SystemRoot\System32\tar.exe" -czf $f -C $stage Tailscale
+      # archive check: kharab/adhoori file upload na ho
+      & "$env:SystemRoot\System32\tar.exe" -tzf $f 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0 -or (Get-Item $f).Length -lt 200) { Write-Host "Tailscale archive kharab, upload skip"; exit 0 }
+      if (Upload-WithBackup $f) {
+       if ($sig) { Set-Content -Path "C:\ts-sig.txt" -Value $sig -NoNewline }
+       Write-Host "[$(Get-Date)] Tailscale state saved"
+      } else { Write-Host "Tailscale state upload fail, agli baar phir try hoga" }
+     } catch { Write-Host "Tailscale state save fail: $_" }
+     exit 0
+     '@ | Set-Content -Path "C:\save-ts.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     # Tailscale login state (sirf change hone par upload)
+     if (Test-Path "C:\save-ts.ps1") { & "C:\save-ts.ps1" }
+     # Taskbar pins: tabhi save jab user session chal chuka ho aur restore apply ho chuka ho (purana achha data overwrite na ho)
+     $tb = "C:\ProgramData\rdp-taskbar"
+     try {
+      if (Test-Path "$tb\applied.flag") {
+       $sid = $null; $prof = $null
+       try {
+        $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+        $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+       } catch {}
+       if ($sid -and $prof) {
+        $loaded = $false
+        $root = "Registry::HKEY_USERS\$sid"
+        if (-not (Test-Path $root)) {
+         reg load HKU\TbSave "$prof\NTUSER.DAT" 2>&1 | Out-Null
+         if ($LASTEXITCODE -eq 0) { $loaded = $true; $root = "Registry::HKEY_USERS\TbSave" } else { $root = $null }
+        }
+        if ($root) {
+         $tbRel = "Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
+         $items = @(Dump-Tree "$root\$tbRel" $tbRel)
+         $hasFav = @($items | Where-Object { $_.r -eq $tbRel -and $_.n -eq "Favorites" }).Count -gt 0
+         if ($hasFav) {
+          $pinDir = "$prof\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned"
+          $json = ConvertTo-Json -InputObject @($items) -Depth 4 -Compress
+          $sb = New-Object System.Text.StringBuilder
+          [void]$sb.Append($json)
+          if (Test-Path -LiteralPath $pinDir) {
+           foreach ($f in @(Get-ChildItem -LiteralPath $pinDir -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
+            [void]$sb.Append($f.FullName.Substring($pinDir.Length))
+            [void]$sb.Append("|")
+            [void]$sb.Append((Get-FileHash -LiteralPath $f.FullName -Algorithm MD5).Hash)
+           }
+          }
+          $sha = [System.Security.Cryptography.SHA1]::Create()
+          $sig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())))
+          if (-not ((Test-Path "$tb\sig.txt") -and ((Get-Content "$tb\sig.txt" -Raw).Trim() -eq $sig))) {
+           $st = "$env:TEMP\tbstage"
+           Remove-Item $st -Recurse -Force -ErrorAction SilentlyContinue
+           New-Item -ItemType Directory -Force -Path $st | Out-Null
+           Set-Content -Path "$st\taskband.json" -Value $json
+           if (Test-Path -LiteralPath $pinDir) { Copy-Item -LiteralPath $pinDir -Destination "$st\UserPinned" -Recurse -Force -ErrorAction SilentlyContinue }
+           $tf = "$env:TEMP\taskbar.tgz"
+           Remove-Item $tf -Force -ErrorAction SilentlyContinue
+           & "$env:SystemRoot\System32\tar.exe" -czf $tf -C $st .
+           & "$env:SystemRoot\System32\tar.exe" -tzf $tf 2>&1 | Out-Null
+           if ($LASTEXITCODE -eq 0 -and (Test-Path $tf)) {
+            if (Upload-WithBackup $tf) { Set-Content -Path "$tb\sig.txt" -Value $sig -NoNewline; Write-Host "[$(Get-Date)] Taskbar pins saved" }
+            else { Write-Host "Taskbar upload fail, agli baar phir try hoga" }
+           }
+          }
+         }
+        }
+        if ($loaded) { $items = $null; [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Seconds 1; reg unload HKU\TbSave | Out-Null }
+       }
+      }
+     } catch { Write-Host "Taskbar save fail: $_" }
+     exit 0
+     '@ | Set-Content -Path "C:\save-quick.ps1"
+     reg load HKU\DefTmp "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $k = "Registry::HKEY_USERS\DefTmp\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+     if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+     $map = @{
+      "Desktop" = "Desktop"
+      "Personal" = "Documents"
+      "{374DE290-123F-4565-9164-39C4925E467B}" = "Downloads"
+      "My Pictures" = "Pictures"
+      "My Video" = "Videos"
+      "My Music" = "Music"
+     }
+     foreach ($n in $map.Keys) {
+      Set-ItemProperty -Path $k -Name $n -Value "$dir\$($map[$n])" -Type ExpandString
+     }
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefTmp | Out-Null
+     gh release view rdp-data --repo $repo *> $null
+     if ($LASTEXITCODE -ne 0) {
+      gh release create rdp-data --repo $repo --title "RDP data" --notes "Saved RDP data. Delete mat karna."
+      Write-Host "Pehli baar run hai, purana data nahi hai."
+     } else {
+      if (Restore-Archive "data.tgz" $dir) {
+       Write-Host "Purana data restore ho gaya."
+      } else {
+       gh release download rdp-data --repo $repo --pattern data.zip --dir $env:TEMP --clobber
+       if (Test-Path "$env:TEMP\data.zip") {
+        Expand-Archive "$env:TEMP\data.zip" -DestinationPath $dir -Force
+        Write-Host "Purana data.zip restore ho gaya."
+       } else {
+        Write-Host "Abhi tak koi data save nahi hua."
+       }
+      }
+     }
+     exit 0
+  - name: Restore Machine Settings
+    run: |
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $t = "$env:TEMP\mach-restore"
+     Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
+     if (Restore-Archive "machine.tgz" $t) {
+      foreach ($r in @(Get-ChildItem "$t\mach" -Filter "*.reg" -ErrorAction SilentlyContinue)) {
+       reg import $r.FullName 2>&1 | Out-Null
+      }
+      Write-Host "Machine settings restore ho gayi."
+     } else { Write-Host "Machine settings abhi tak save nahi hui." }
+     exit 0
+  - name: Chrome Login Fix (App-Bound Encryption OFF)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $k = 'HKLM:\SOFTWARE\Policies\Google\Chrome'
+     New-Item -Path $k -Force | Out-Null
+     Set-ItemProperty -Path $k -Name ApplicationBoundEncryptionEnabled -Value 0 -Type DWord
+     Write-Host "Chrome ApplicationBoundEncryptionEnabled=0 set (Google login save hoga)"
+     exit 0
+  - name: Fresh Windows Cleanup
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     . "C:\persist-lib.ps1"
+     $names = @(Get-AssetNames)
+     if (($names -notcontains "fresh-v2.flag") -or ($env:RESET_APPS -eq "true")) {
+      Write-Host "Purane saved apps (VS Code/Antigravity etc.) clear kar rahe hain"
+      foreach ($n in $names) { if ($n -like "apps-files*" -or $n -like "apps-meta*") { Remove-Asset $n } }
+      Set-Content -Path "$env:TEMP\fresh-v2.flag" -Value "ok" -NoNewline
+      gh release upload rdp-data "$env:TEMP\fresh-v2.flag" --repo $env:GITHUB_REPOSITORY --clobber
+     }
+     foreach ($d in "C:\RDPData\Desktop", "C:\Users\Public\Desktop") {
+      foreach ($pat in "Visual Studio Code*", "Antigravity*", "Codex*", "ChatGPT*", "Microsoft Edge*", "Firefox*", "R *", "RStudio*", "Unity Hub*", "Unity*") {
+       Get-ChildItem $d -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      }
+     }
+     @'
+     $ErrorActionPreference = "Continue"
+     $procs = @()
+     $ff = "C:\Program Files\Mozilla Firefox\uninstall\helper.exe"
+     if (Test-Path $ff) { $procs += Start-Process $ff -ArgumentList "/S" -PassThru }
+     $vs = "C:\Program Files\Microsoft VS Code\unins000.exe"
+     if (Test-Path $vs) { $procs += Start-Process $vs -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -PassThru }
+     $edge = Get-ChildItem "C:\Program Files (x86)\Microsoft\Edge\Application" -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d' } |
+      ForEach-Object { Join-Path $_.FullName "Installer\setup.exe" } |
+      Where-Object { Test-Path $_ } | Select-Object -First 1
+     if ($edge) { $procs += Start-Process $edge -ArgumentList "--uninstall", "--system-level", "--verbose-logging", "--force-uninstall" -PassThru }
+     Get-Process -Name "Unity Hub", "Unity" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+     $uh = "C:\Program Files\Unity Hub\Uninstall Unity Hub.exe"
+     if (Test-Path $uh) { $procs += Start-Process $uh -ArgumentList "/S" -PassThru }
+     $rU = Get-ChildItem "C:\Program Files\R" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "unins000.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+     if ($rU) { $procs += Start-Process $rU -ArgumentList "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES" -PassThru }
+     foreach ($p in $procs) { if (-not $p.WaitForExit(120000)) { try { $p.Kill() } catch {} } }
+     $sm = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs"
+     foreach ($pat in "Firefox*", "Microsoft Edge*", "R *", "RStudio*", "Unity Hub*", "Unity*") { Get-ChildItem $sm -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue }
+     Remove-Item "$sm\Visual Studio Code" -Recurse -Force -ErrorAction SilentlyContinue
+     foreach ($d in "Unity Hub", "R") { Remove-Item "$sm\$d" -Recurse -Force -ErrorAction SilentlyContinue }
+     Set-Content -Path "C:\cleanup.done" -Value "ok"
+     '@ | Set-Content -Path "C:\fresh-cleanup.ps1"
+     Remove-Item "C:\cleanup.done" -Force -ErrorAction SilentlyContinue
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\fresh-cleanup.ps1"
+     Write-Host "Cleanup background me shuru (Firefox/Edge/VS Code uninstall)."
+     exit 0
+  - name: Configure Core RDP Settings
+    run: |
+     $ErrorActionPreference = "Continue"
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+         -Name "fDenyTSConnections" -Value 0 -Force
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+         -Name "UserAuthentication" -Value 0 -Force
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+         -Name "SecurityLayer" -Value 1 -Force
+     netsh advfirewall firewall delete rule name="RDP-Tailscale"
+     netsh advfirewall firewall add rule name="RDP-Tailscale" `
+     dir=in action=allow protocol=TCP localport=3389
+     # UDP 3389 bhi khula: RDP UDP transport = smooth/kam lag
+     netsh advfirewall firewall delete rule name="RDP-Tailscale-UDP" | Out-Null
+     netsh advfirewall firewall add rule name="RDP-Tailscale-UDP" `
+     dir=in action=allow protocol=UDP localport=3389
+     Restart-Service -Name TermService -Force
+     exit 0
+  - name: Set India Region (Timezone, Location, Language)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     try { Set-TimeZone -Id "India Standard Time" } catch { tzutil /s "India Standard Time" }
+     try { Set-WinHomeLocation -GeoId 113 } catch { Write-Host "HomeLocation fail: $_" }
+     try { Set-Culture -CultureInfo en-IN } catch { Write-Host "Culture fail: $_" }
+     try { Set-WinSystemLocale -SystemLocale en-IN } catch { Write-Host "SystemLocale fail: $_" }
+     try { Set-WinUserLanguageList -LanguageList en-IN -Force } catch { Write-Host "LangList fail: $_" }
+     try { Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true } catch { Write-Host "Copy intl settings fail: $_" }
+     Write-Host "Region set: India (IST, en-IN)"
+     Write-Host "Time now: $(Get-Date)"
+     exit 0
+  - name: Enable Audio and Mic (RDP Redirection)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     foreach ($svc in "AudioEndpointBuilder", "Audiosrv", "MMCSS", "UmRdpService") {
+      Set-Service -Name $svc -StartupType Automatic -ErrorAction SilentlyContinue
+      Start-Service -Name $svc -ErrorAction SilentlyContinue
+     }
+     # RDP: speaker + mic redirection allow
+     $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+     New-Item -Path $ts -Force | Out-Null
+     Set-ItemProperty -Path $ts -Name fDisableAudioCapture -Value 0 -Type DWord
+     Remove-ItemProperty -Path $ts -Name AudioRedirectionMode -ErrorAction SilentlyContinue
+     $wsk = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+     Set-ItemProperty -Path $wsk -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue
+     # Windows microphone privacy: apps (Discord) ko mic access allow
+     $cap = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+     New-Item -Path $cap -Force | Out-Null
+     Set-ItemProperty -Path $cap -Name Value -Value Allow -Type String
+     $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'
+     New-Item -Path $pol -Force | Out-Null
+     Set-ItemProperty -Path $pol -Name LetAppsAccessMicrophone -Value 1 -Type DWord
+     # Naye users (akash) ke liye bhi mic allow (Default profile)
+     reg load HKU\DefAud "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $dk = 'Registry::HKEY_USERS\DefAud\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+     New-Item -Path $dk -Force | Out-Null
+     Set-ItemProperty -Path $dk -Name Value -Value Allow -Type String
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefAud | Out-Null
+     Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+     Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+     Get-Service AudioEndpointBuilder, Audiosrv, TermService | Format-Table Name, Status, StartType | Out-String | Write-Host
+     Write-Host "Speaker + Mic redirection ON, mic privacy allow set"
+     exit 0
+  - name: Install Virtual Mic (VB-CABLE) - PC side mic
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $zip = "$env:TEMP\vbcable.zip"
+     $dir = "$env:TEMP\vbcable"
+     try { Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip" -OutFile $zip -UseBasicParsing -ErrorAction Stop } catch { Write-Host "VB-CABLE download fail: $_" }
+     if (Test-Path $zip) {
+      Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+      Expand-Archive -Path $zip -DestinationPath $dir -Force
+      # driver publisher ko trust karo taaki install silent chale
+      $cat = Get-ChildItem $dir -Recurse -Filter "*.cat" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($cat) {
+       $sig = Get-AuthenticodeSignature $cat.FullName
+       if ($sig.SignerCertificate) {
+        $cer = "$env:TEMP\vb.cer"
+        [IO.File]::WriteAllBytes($cer, $sig.SignerCertificate.Export('Cert'))
+        certutil -addstore -f TrustedPublisher $cer | Out-Null
+       }
+      }
+      $setup = Get-ChildItem $dir -Recurse -Include "VBCABLE_Setup_ARM64.exe", "VBCABLE_Setup_x64.exe" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
+      if ($setup) { Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -WorkingDirectory $setup.DirectoryName -Wait -NoNewWindow }
+     }
+     Start-Sleep -Seconds 5
+     $found = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "VB-Audio|CABLE" })
+     if ($found.Count -eq 0) {
+      Write-Host "Direct install se nahi mila, choco se try kar rahe hain"
+      choco install vb-cable -y --no-progress 2>&1 | Out-Null
+      Start-Sleep -Seconds 5
+      $found = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "VB-Audio|CABLE" })
+     }
+     Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+     if ($found.Count -gt 0) { Write-Host "Virtual mic ready: 'CABLE Output (VB-Audio Virtual Cable)' (apps me mic ki jagah ye chuno)" }
+     else { Write-Host "Virtual mic install nahi hua (VB-CABLE)" }
+     Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Format-Table Name, Status | Out-String | Write-Host
+     exit 0
+  - name: Performance Tuning (smooth RDP + real Windows look)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     # High performance power plan
+     powercfg /setactive SCHEME_MIN 2>&1 | Out-Null
+     # CPU kabhi dheema/park na ho (smooth ke liye)
+     powercfg /setacvalueindex SCHEME_MIN SUB_PROCESSOR PROCTHROTTLEMIN 100 2>&1 | Out-Null
+     powercfg /setacvalueindex SCHEME_MIN SUB_PROCESSOR CPMINCORES 100 2>&1 | Out-Null
+     powercfg /setactive SCHEME_MIN 2>&1 | Out-Null
+     # foreground (jo window kholi hai) ko zyada CPU + network throttling band
+     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name Win32PrioritySeparation -Value 38 -Type DWord -ErrorAction SilentlyContinue
+     $sp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+     Set-ItemProperty -Path $sp -Name NetworkThrottlingIndex -Value -1 -Type DWord -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path $sp -Name SystemResponsiveness -Value 10 -Type DWord -ErrorAction SilentlyContinue
+     netsh int tcp set global autotuninglevel=normal 2>&1 | Out-Null
+     netsh int tcp set global rss=enabled 2>&1 | Out-Null
+     powercfg /change standby-timeout-ac 0 | Out-Null
+     powercfg /change monitor-timeout-ac 0 | Out-Null
+     # Defender real-time scan band (sabse bada CPU khane wala)
+     try {
+      Set-MpPreference -DisableRealtimeMonitoring $true -DisableIOAVProtection $true -DisableBehaviorMonitoring $true -DisableScriptScanning $true -DisableArchiveScanning $true
+      Write-Host "Defender real-time OFF"
+     } catch { Write-Host "Defender off fail: $_" }
+     # Faltu background services band + disabled
+     $svcs = @("wuauserv","UsoSvc","WaaSMedicSvc","DiagTrack","SysMain","WSearch","WerSvc","DoSvc","dmwappushservice","MapsBroker","RetailDemo","docker","com.docker.service","MSSQLSERVER",'MSSQL$SQLEXPRESS',"SQLWriter","SQLBrowser","postgresql-x64-14","postgresql-x64-15","postgresql-x64-16","MySQL","MongoDB","W3SVC","WAS","Jenkins")
+     foreach ($n in $svcs) {
+      $sv = Get-Service -Name $n -ErrorAction SilentlyContinue
+      if ($sv) {
+       Stop-Service -Name $n -Force -ErrorAction SilentlyContinue
+       Set-Service -Name $n -StartupType Disabled -ErrorAction SilentlyContinue
+      }
+     }
+     # Windows Update + telemetry policies
+     $wu = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+     New-Item -Path $wu -Force | Out-Null
+     Set-ItemProperty -Path $wu -Name NoAutoUpdate -Value 1 -Type DWord
+     $dc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+     New-Item -Path $dc -Force | Out-Null
+     Set-ItemProperty -Path $dc -Name AllowTelemetry -Value 0 -Type DWord
+     # RDP smooth + real Windows jaisa look: 32-bit color (client jo maange), UDP+TCP, H.264, 60 FPS
+     $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+     New-Item -Path $ts -Force | Out-Null
+     Remove-ItemProperty -Path $ts -Name ColorDepth -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path $ts -Name VisualExperiencePolicy -ErrorAction SilentlyContinue
+     Set-ItemProperty -Path $ts -Name SelectTransport -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name MaxCompressionLevel -Value 2 -Type DWord
+     Set-ItemProperty -Path $ts -Name fClientDisableUDP -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name AVC444ModePreferred -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name AVCHardwareEncodePreferred -Value 0 -Type DWord
+     Set-ItemProperty -Path $ts -Name KeepAliveEnable -Value 1 -Type DWord
+     Set-ItemProperty -Path $ts -Name KeepAliveInterval -Value 1 -Type DWord
+     # RDP frame rate 30 -> 60 FPS (DWM frame interval 15ms)
+     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -Name DWMFRAMEINTERVAL -Value 15 -Type DWord -ErrorAction SilentlyContinue
+     # Animations/transparency/shadows ON - real Windows look (naye users ke liye Default profile me)
+     reg load HKU\DefPerf "C:\Users\Default\NTUSER.DAT" | Out-Null
+     $base = 'Registry::HKEY_USERS\DefPerf'
+     New-Item -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects" -Name VisualFXSetting -Value 3 -Type DWord
+     New-Item -Path "$base\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name EnableTransparency -Value 1 -Type DWord
+     New-Item -Path "$base\Control Panel\Desktop" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name UserPreferencesMask -Value ([byte[]](0x9E,0x3E,0x07,0x80,0x12,0x00,0x00,0x00)) -Type Binary
+     New-Item -Path "$base\Control Panel\Desktop\WindowMetrics" -Force | Out-Null
+     Set-ItemProperty -Path "$base\Control Panel\Desktop\WindowMetrics" -Name MinAnimate -Value "1" -Type String
+     # real Windows look: ClearType fonts, full window drag, smooth menus/animations
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name DragFullWindows -Value "1" -Type String
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name FontSmoothing -Value "2" -Type String
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name FontSmoothingType -Value 2 -Type DWord
+     Set-ItemProperty -Path "$base\Control Panel\Desktop" -Name MenuShowDelay -Value "100" -Type String
+     New-Item -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Force | Out-Null
+     foreach ($n in "TaskbarAnimations","ListviewAlphaSelect","ListviewShadow") { Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name $n -Value 1 -Type DWord }
+     Set-ItemProperty -Path "$base\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name IconsOnly -Value 0 -Type DWord
+     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+     Start-Sleep -Seconds 2
+     reg unload HKU\DefPerf | Out-Null
+     Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+     # Heavy scheduled tasks band (NGEN, telemetry, Defender scan, update, Server Manager)
+     $paths = @("\Microsoft\Windows\.NET Framework\*","\Microsoft\Windows\Application Experience\*","\Microsoft\Windows\Customer Experience Improvement Program\*","\Microsoft\Windows\UpdateOrchestrator\*","\Microsoft\Windows\WindowsUpdate\*","\Microsoft\Windows\Windows Defender\*","\Microsoft\Windows\Servicing\*","\Microsoft\Windows\Server Manager\*","\Microsoft\Windows\Defrag\*","\Microsoft\Windows\DiskDiagnostic\*","\Microsoft\Windows\Maintenance\*","\Microsoft\Windows\Windows Error Reporting\*","\Microsoft\Windows\Chkdsk\*")
+     foreach ($tp in $paths) {
+      Get-ScheduledTask -TaskPath $tp -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+     }
+     $mt = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'
+     New-Item -Path $mt -Force | Out-Null
+     Set-ItemProperty -Path $mt -Name MaintenanceDisabled -Value 1 -Type DWord
+     Get-Process -Name mscorsvw, CompatTelRunner, TiWorker, MusNotification, MoUsoCoreWorker, ServerManager, wsqmcons, DismHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+     Write-Host "Heavy scheduled tasks disabled"
+     $os = Get-CimInstance Win32_OperatingSystem
+     $ramUsed = [math]::Round((($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize) * 100)
+     Write-Host "Performance tuning done. RAM use abhi: $ramUsed%"
+     exit 0
+  - name: Create RDP User (akash)
+    run: |
+     $ErrorActionPreference = "Continue"
+     $user = $env:RDP_USER
+     $pass = $env:RDP_PASS
+     try {
+      secedit /export /cfg C:\secpol.cfg | Out-Null
+      (Get-Content C:\secpol.cfg) -replace 'PasswordComplexity = 1', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength = \d+', 'MinimumPasswordLength = 0' | Set-Content C:\secpol.cfg
+      secedit /configure /db C:\Windows\security\local.sdb /cfg C:\secpol.cfg /areas SECURITYPOLICY | Out-Null
+     } catch { Write-Host "Password policy change fail: $_" }
+     $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
+     if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+      Set-LocalUser -Name $user -Password $securePass
+     } else {
+      try {
+       New-LocalUser -Name $user -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
+      } catch {
+       Write-Host "New-LocalUser fail ($_), net user se try kar rahe hain"
+       net user $user "$pass" /add /y
+      }
+     }
+     Add-LocalGroupMember -Group "Administrators" -Member $user -ErrorAction SilentlyContinue
+     Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+     if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+      Write-Error "User creation failed"
+      exit 1
+     }
+     Write-Host "User '$user' ready."
+  - name: Hide runneradmin (sirf akash dikhe)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+     New-Item -Path $k -Force | Out-Null
+     Set-ItemProperty -Path $k -Name runneradmin -Value 0 -Type DWord
+     Remove-LocalGroupMember -Group "Remote Desktop Users" -Member runneradmin -ErrorAction SilentlyContinue
+     Write-Host "runneradmin login screen se hidden (account delete nahi, kyunki workflow isi se chal raha hai)"
+     exit 0
+  - name: Create Profile and Restore App Data
+    run: |
+     $ErrorActionPreference = "Continue"
+     Add-Type -TypeDefinition @"
+     using System;
+     using System.Text;
+     using System.Runtime.InteropServices;
+     public class UserProf {
+      [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+      public static extern int CreateProfile(
+       [MarshalAs(UnmanagedType.LPWStr)] string pszUserSid,
+       [MarshalAs(UnmanagedType.LPWStr)] string pszUserName,
+       [Out][MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszProfilePath,
+       uint cchProfilePath);
+     }
+     "@
+     $sid = (Get-LocalUser -Name $env:RDP_USER).SID.Value
+     Write-Host "RDP user SID: $sid"
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern last-sid.txt --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\last-sid.txt") {
+      $oldSid = (Get-Content "$env:TEMP\last-sid.txt" -Raw).Trim()
+      if ($oldSid -eq $sid) { Write-Host "SID SAME HAI: saved login (Chrome/VS Code) chal sakte hain" }
+      else { Write-Host "SID BADLA (purana $oldSid): Windows-encrypted login is machine par nahi chalega" }
+     }
+     Set-Content -Path "$env:TEMP\last-sid.txt" -Value $sid -NoNewline
+     gh release upload rdp-data "$env:TEMP\last-sid.txt" --repo $env:GITHUB_REPOSITORY --clobber
+     $sb  = New-Object System.Text.StringBuilder 260
+     $hr  = [UserProf]::CreateProfile($sid, $env:RDP_USER, $sb, 260)
+     Write-Host "CreateProfile result: $hr  path: $sb"
+     $prof = $null
+     try {
+      $prof = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+     } catch {}
+     if (-not $prof) {
+      Write-Host "PROFILE NAHI BANA - AppData restore skip (varna login par galat profile ban sakta hai)"
+      exit 0
+     }
+     Write-Host "Profile path: $prof"
+     . "C:\persist-lib.ps1"
+     # purane (legacy) archives pehle, phir naye per-app archives upar se overwrite karte hain
+     foreach ($name in "appdata.tgz", "chrome.tgz", "brave.tgz", "shell.tgz", "fonts.tgz", "applocal.tgz", "approaming.tgz", "applow.tgz", "profile.tgz") {
+      if (Restore-Archive $name $prof) { Write-Host "$name restore ho gaya." }
+      else { Write-Host "$name abhi tak save nahi hua." }
+     }
+     $appNames = @(Get-AssetNames | ForEach-Object { $_ -replace '\.part\d+$', '' } | Where-Object { $_ -match '^(al|ar|ao)-.+\.tgz$' } | Sort-Object -Unique)
+     foreach ($name in $appNames) {
+      if (Restore-Archive $name $prof) { Write-Host "$name restore ho gaya." }
+      else { Write-Host "$name restore nahi hua." }
+     }
+     try { Save-AppArchives $prof -SigOnly } catch { Write-Host "sig init fail: $_" }
+     Write-Host "AppData\Local after restore: $((Get-ChildItem "$prof\AppData\Local" -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ', ')"
+     try {
+      $ErrorActionPreference = "Continue"
+      $hiv = Get-Asset "settings.hiv" $env:TEMP
+      if (-not $hiv) { $hiv = "$env:TEMP\settings.hiv" }
+      $hive = "$prof\NTUSER.DAT"
+      if ((Test-Path $hiv) -and (Test-Path $hive)) {
+       reg load HKU\RdpNew "$hive" | Out-Null
+       reg load HKU\RdpOld "$hiv" | Out-Null
+       $cv = "Software\Microsoft\Windows\CurrentVersion"
+       $keys = @(
+        "Control Panel", "Environment", "Keyboard Layout",
+        "$cv\Themes", "$cv\Search", "$cv\Run", "$cv\Uninstall", "$cv\Policies",
+        "$cv\Explorer\Advanced", "$cv\Explorer\Accent", "$cv\Explorer\StuckRects3",
+        "$cv\Explorer\Taskband", "$cv\Explorer\CabinetState", "$cv\Explorer\HideDesktopIcons",
+        "$cv\Explorer\Ribbon", "$cv\Explorer\StartPage", "$cv\Explorer\StartPage2",
+        "Software\Microsoft\Windows\DWM", "Console", "Network", "Printers",
+        "$cv\Explorer\FileExts", "$cv\Explorer\RecentDocs", "$cv\Explorer\TypedPaths",
+        "$cv\Explorer\Wallpapers", "$cv\Explorer\VisualEffects", "$cv\Explorer\ComDlg32",
+        "$cv\Explorer\Streams", "$cv\Applets", "$cv\Notifications\Settings",
+        "Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+       )
+       foreach ($k in $keys) {
+        if (Test-Path -LiteralPath "Registry::HKEY_USERS\RdpOld\$k") {
+         reg copy "HKU\RdpOld\$k" "HKU\RdpNew\$k" /s /f | Out-Null
+        }
+       }
+       foreach ($v in @(Get-ChildItem "Registry::HKEY_USERS\RdpOld\Software" -ErrorAction SilentlyContinue)) {
+        $vn = $v.PSChildName
+        if ($vn -in "Microsoft", "Classes", "Policies", "Wow6432Node") { continue }
+        reg copy "HKU\RdpOld\Software\$vn" "HKU\RdpNew\Software\$vn" /s /f | Out-Null
+       }
+       $msDeny = @("Windows", "Windows NT", "Cryptography", "SystemCertificates", "IdentityCRL", "Protected Storage System Provider", "Windows Defender", "Active Setup", "CTF", "Input", "InputPersonalization", "Personalization", "Multimedia", "MSF", "Speech", "SystemSettings", "Internet Explorer", "OneDrive", "WindowsRuntime")
+       foreach ($v in @(Get-ChildItem "Registry::HKEY_USERS\RdpOld\Software\Microsoft" -ErrorAction SilentlyContinue)) {
+        $vn = $v.PSChildName
+        if ($msDeny -contains $vn) { continue }
+        reg copy "HKU\RdpOld\Software\Microsoft\$vn" "HKU\RdpNew\Software\Microsoft\$vn" /s /f | Out-Null
+       }
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpOld | Out-Null
+       reg unload HKU\RdpNew | Out-Null
+       Write-Host "Windows settings restore ho gayi."
+      } else { Write-Host "Saved Windows settings abhi nahi hain, skip" }
+     } catch { Write-Host "Settings restore fail: $_" }
+     try {
+      $wp = Get-ChildItem "C:\RDPData\wallpaper" -Filter "wall.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+      $hive = "$prof\NTUSER.DAT"
+      if ($wp -and (Test-Path $hive)) {
+       $style = "10"; $tile = "0"
+       if (Test-Path "C:\RDPData\wallpaper\settings.json") {
+        $j = Get-Content "C:\RDPData\wallpaper\settings.json" -Raw | ConvertFrom-Json
+        if ($j.style) { $style = "$($j.style)" }
+        if ($j.tile) { $tile = "$($j.tile)" }
+       }
+       reg load HKU\RdpWall "$hive" | Out-Null
+       $k = "Registry::HKEY_USERS\RdpWall\Control Panel\Desktop"
+       Set-ItemProperty -Path $k -Name Wallpaper -Value $wp.FullName
+       Set-ItemProperty -Path $k -Name WallpaperStyle -Value $style
+       Set-ItemProperty -Path $k -Name TileWallpaper -Value $tile
+       @'
+       $wp = Get-ChildItem "C:\RDPData\wallpaper" -Filter "wall.*" -ErrorAction SilentlyContinue | Select-Object -First 1
+       if (-not $wp) { exit 0 }
+       $style = "10"; $tile = "0"
+       try {
+        $j = Get-Content "C:\RDPData\wallpaper\settings.json" -Raw | ConvertFrom-Json
+        if ($j.style) { $style = "$($j.style)" }
+        if ($j.tile) { $tile = "$($j.tile)" }
+       } catch {}
+       $dk = "HKCU:\Control Panel\Desktop"
+       Set-ItemProperty -Path $dk -Name WallpaperStyle -Value $style
+       Set-ItemProperty -Path $dk -Name TileWallpaper -Value $tile
+       Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class WallApply { [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int SystemParametersInfo(int a, int b, string c, int d); }'
+       [WallApply]::SystemParametersInfo(20, 0, $wp.FullName, 3) | Out-Null
+     '@ | Set-Content -Path "C:\apply-wall.ps1"
+       reg add "HKU\RdpWall\Software\Microsoft\Windows\CurrentVersion\Run" /v ApplyWallpaper /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\apply-wall.ps1" /f | Out-Null
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpWall | Out-Null
+       Write-Host "Wallpaper restore set: $($wp.FullName)"
+      } else { Write-Host "Saved wallpaper abhi nahi hai, skip" }
+     } catch { Write-Host "Wallpaper restore fail: $_" }
+     try {
+      $tb = "C:\ProgramData\rdp-taskbar"
+      Remove-Item $tb -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path "$tb\restore" | Out-Null
+      icacls $tb /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+      $tbz = Get-Asset "taskbar.tgz" $env:TEMP -Tgz
+      if ($tbz) {
+       & "$env:SystemRoot\System32\tar.exe" -xzf $tbz -C "$tb\restore"
+       Remove-Item $tbz -Force -ErrorAction SilentlyContinue
+       Write-Host "Saved taskbar pins mil gaye, logon par apply honge."
+      } else { Write-Host "Saved taskbar abhi nahi hai, skip" }
+      $hiveT = "$prof\NTUSER.DAT"
+      if (Test-Path $hiveT) {
+
+
+     @'
+     $ErrorActionPreference = "Continue"
+     $tb = "C:\ProgramData\rdp-taskbar"
+     function L($m) { "[$(Get-Date -Format T)] $m" | Add-Content "$tb\apply.log" }
+     if (Test-Path "$tb\applied.flag") { exit 0 }
+     $my = (Get-Process -Id $PID).SessionId
+     $src = "$tb\restore"
+     if (-not (Test-Path "$src\taskband.json")) {
+      L "saved taskbar nahi hai, kuch apply nahi kiya"
+      Set-Content -Path "$tb\applied.flag" -Value "none"
+      exit 0
+     }
+     try {
+      # explorer ready hone ka wait, phir apps restore / Chrome install ka thoda wait (pins ka exe maujood ho)
+      for ($i = 0; $i -lt 45; $i++) {
+       if (@(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my }).Count -gt 0) { break }
+       Start-Sleep -Seconds 2
+      }
+      Start-Sleep -Seconds 5
+      for ($i = 0; $i -lt 75 -and -not (Test-Path "C:\apps-restored.flag"); $i++) { Start-Sleep -Seconds 2 }
+      for ($i = 0; $i -lt 60; $i++) {
+       if ((Test-Path "C:\bg-install.log") -and ((Get-Content "C:\bg-install.log" -Raw) -match "bg install done")) { break }
+       Start-Sleep -Seconds 2
+      }
+      $items = @(Get-Content "$src\taskband.json" -Raw | ConvertFrom-Json)
+      $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+      $root = "Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"
+      try { $hkcu.DeleteSubKeyTree($root, $false) } catch {}
+      foreach ($e in $items) {
+       $sk = $hkcu.CreateSubKey($e.r)
+       $kind = [Microsoft.Win32.RegistryValueKind]$e.k
+       switch ($e.k) {
+        "Binary"      { $val = [byte[]][Convert]::FromBase64String([string]$e.v) }
+        "DWord"       { $val = [int]$e.v }
+        "QWord"       { $val = [long]$e.v }
+        "MultiString" { $val = [string[]]@($e.v) }
+        default       { $val = [string]$e.v }
+       }
+       $sk.SetValue($e.n, $val, $kind)
+       $sk.Close()
+      }
+      $pinSrc = "$src\UserPinned"
+      $pinDst = "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned"
+      if (Test-Path $pinSrc) {
+       New-Item -ItemType Directory -Force -Path $pinDst | Out-Null
+       robocopy $pinSrc $pinDst /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+      }
+      # explorer ko force-kill: graceful band karte to wo purani pins registry me wapas likh deta
+      Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my } | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 4
+      if (@(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $my }).Count -eq 0) { Start-Process explorer.exe }
+      Set-Content -Path "$tb\applied.flag" -Value "ok"
+      L "taskbar pins apply ho gaye ($($items.Count) values)"
+     } catch {
+      L "taskbar apply fail: $_"
+      Set-Content -Path "$tb\applied.flag" -Value "fail"
+     }
+     exit 0
+     '@ | Set-Content -Path "C:\apply-taskbar.ps1"
+
+       reg load HKU\RdpTb "$hiveT" | Out-Null
+       reg add "HKU\RdpTb\Software\Microsoft\Windows\CurrentVersion\Run" /v ApplyTaskbar /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\apply-taskbar.ps1" /f | Out-Null
+       [gc]::Collect(); [gc]::WaitForPendingFinalizers()
+       Start-Sleep -Seconds 2
+       reg unload HKU\RdpTb | Out-Null
+       Write-Host "Taskbar apply logon par chalega (log: C:\ProgramData\rdp-taskbar\apply.log)"
+      }
+     } catch { Write-Host "Taskbar restore setup fail: $_" }
+     exit 0
+  - name: Install Tailscale and Restore Saved Login
+    run: |
+     $ErrorActionPreference = "Continue"
+     $installerPath = "$env:TEMP\tailscale.msi"
+     $urls = @("https://pkgs.tailscale.com/stable/tailscale-setup-latest-arm64.msi", "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi")
+     $installed = $false
+     for ($try = 1; $try -le 4 -and -not $installed; $try++) {
+      foreach ($u in $urls) {
+       Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+       try { Invoke-WebRequest -Uri $u -OutFile $installerPath -ErrorAction Stop } catch { Write-Host "Tailscale download fail ($u): $_"; continue }
+       if (-not (Test-Path $installerPath) -or (Get-Item $installerPath).Length -lt 1MB) { continue }
+       $mp = Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -PassThru
+       Write-Host "Tailscale msi exit: $($mp.ExitCode) (try $try)"
+       if ($mp.ExitCode -eq 0 -or $mp.ExitCode -eq 3010) { $installed = $true; break }
+      }
+      if (-not $installed) { Start-Sleep -Seconds 10 }
+     }
+     Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+     if (-not $installed) { Write-Error "Tailscale install nahi hua"; exit 1 }
+     Set-Service -Name "Tailscale" -StartupType Automatic -ErrorAction SilentlyContinue
+     for ($i = 0; $i -lt 40; $i++) {
+      $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+      if ($svc -and $svc.Status -eq "Running") { break }
+      if ($svc -and $svc.Status -ne "Running") { Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue }
+      Start-Sleep -Seconds 2
+     }
+     . "C:\persist-lib.ps1"
+     # latest state, na mile ya kharab ho to backup copy (.bak) se restore
+     $tsSaved = Get-Asset "tailscale-state.tgz" $env:TEMP -Tgz
+     if ($tsSaved) {
+      Stop-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 4
+      New-Item -ItemType Directory -Force -Path "$env:ProgramData" | Out-Null
+      & "$env:SystemRoot\System32\tar.exe" -xzf $tsSaved -C "$env:ProgramData"
+      Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+      for ($i = 0; $i -lt 40; $i++) {
+       $svc = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+       if ($svc -and $svc.Status -eq "Running") { break }
+       Start-Sleep -Seconds 2
+      }
+      Remove-Item $tsSaved -Force -ErrorAction SilentlyContinue
+      Write-Host "Purana Tailscale login restore ho gaya."
+     } else {
+      Write-Host "Saved Tailscale state nahi mila ya kharab hai (TS_AUTHKEY se auto-login, warna naya login link)."
+     }
+     exit 0
+  - name: Install Extra Apps (apps.txt)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     $list = "C:\RDPData\apps.txt"
+     if (-not (Test-Path $list)) { Write-Host "apps.txt nahi hai, skip"; exit 0 }
+     foreach ($line in Get-Content $list) {
+      $l = $line.Trim()
+      if (-not $l -or $l.StartsWith("#")) { continue }
+      Write-Host "=== $l ==="
+      try {
+       if ($l -like "choco:*") { choco install $l.Substring(6) -y --no-progress; continue }
+       if ($l -match '^https?://') {
+        $ext = if ($l -match '\.msi($|\?)') { ".msi" } else { ".exe" }
+        $f = "$env:TEMP\" + [guid]::NewGuid().ToString("N") + $ext
+        Invoke-WebRequest -Uri $l -OutFile $f
+       } elseif ($l -like "file:*") {
+        $f = Join-Path "C:\RDPData" $l.Substring(5)
+       } else {
+        choco install $l -y --no-progress; continue
+       }
+       if (-not (Test-Path $f)) { Write-Host "File nahi mili: $f"; continue }
+       if ($f -like "*.msi") {
+        $p = Start-Process msiexec -ArgumentList "/i", "`"$f`"", "/qn", "/norestart", "ALLUSERS=1" -PassThru
+       } else {
+        $p = Start-Process $f -ArgumentList "/S", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/ALLUSERS" -PassThru
+       }
+       if (-not $p.WaitForExit(300000)) { $p.Kill(); Write-Host "Timeout (5 min): $l" }
+       else { Write-Host "Done, exit code: $($p.ExitCode)" }
+      } catch { Write-Host "Fail: $l -> $_" }
+     }
+     exit 0
+  - name: App Capture - Baseline lo aur purane installed apps restore karo
+    run: |
+     $ErrorActionPreference = "Continue"
+     $tar = "$env:SystemRoot\System32\tar.exe"
+     for ($i = 0; $i -lt 70 -and -not (Test-Path "C:\cleanup.done"); $i++) { Start-Sleep -Seconds 2 }
+     Write-Host "Cleanup done: $(Test-Path 'C:\cleanup.done')"
+     @'
+     function Get-Names($p, [switch]$Dir) {
+      if (-not (Test-Path -LiteralPath $p)) { return @() }
+      if ($Dir) { return @(Get-ChildItem -LiteralPath $p -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+      return @(Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+     }
+     function Get-Names2($p) {
+      $o = @()
+      foreach ($t in @(Get-ChildItem -LiteralPath $p -Directory -Force -ErrorAction SilentlyContinue)) {
+       foreach ($c in @(Get-ChildItem -LiteralPath $t.FullName -Directory -Force -ErrorAction SilentlyContinue)) { $o += "$($t.Name)/$($c.Name)" }
+      }
+      return $o
+     }
+     function Get-Keys($p) {
+      if (-not (Test-Path -LiteralPath $p)) { return @() }
+      return @(Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+     }
+     function Get-New($cur, $base) {
+      $hs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+      foreach ($b in @($base)) { if ($null -ne $b) { [void]$hs.Add([string]$b) } }
+      return @(@($cur) | Where-Object { $_ -and -not $hs.Contains([string]$_) })
+     }
+     function Get-AppState {
+      $cv   = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion"
+      $cv32 = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
+      $mev = @{}
+      $me = [Environment]::GetEnvironmentVariables("Machine")
+      foreach ($k in $me.Keys) { if ($k -ne "Path") { $mev["$k"] = "$($me[$k])" } }
+      return @{
+       pf       = (Get-Names "C:\Program Files" -Dir)
+       pf86     = (Get-Names "C:\Program Files (x86)" -Dir)
+       pf2      = (Get-Names2 "C:\Program Files")
+       pf862    = (Get-Names2 "C:\Program Files (x86)")
+       cf       = (Get-Names "C:\Program Files\Common Files" -Dir)
+       cf86     = (Get-Names "C:\Program Files (x86)\Common Files" -Dir)
+       pd       = (Get-Names "C:\ProgramData" -Dir)
+       sm       = (Get-Names "C:\ProgramData\Microsoft\Windows\Start Menu\Programs")
+       pub      = (Get-Names "C:\Users\Public\Desktop")
+       dd       = @(Get-Names "D:\")
+       cr       = @(Get-Names "C:\" -Dir)
+       sw       = (Get-Keys "HKLM:\SOFTWARE")
+       sw32     = (Get-Keys "HKLM:\SOFTWARE\WOW6432Node")
+       unin     = (Get-Keys "$cv\Uninstall")
+       unin32   = (Get-Keys "$cv32\Uninstall")
+       apppaths = (Get-Keys "$cv\App Paths")
+       cls      = (Get-Keys "HKLM:\SOFTWARE\Classes")
+       svc      = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+       path     = @(([Environment]::GetEnvironmentVariable("Path", "Machine")) -split ';' | Where-Object { $_ })
+       mev      = $mev
+      }
+     }
+     '@ | Set-Content -Path "C:\app-lib.ps1"
+     @'
+     $ErrorActionPreference = "Continue"
+     $tar = "$env:SystemRoot\System32\tar.exe"
+     if (-not (Test-Path "C:\baseline-apps.json") -or -not (Test-Path "C:\apps-restored.flag")) {
+      Write-Host "App capture: baseline/restore abhi pura nahi hua, save skip"
+      exit 0
+     }
+     . "C:\app-lib.ps1"
+     $base = Get-Content "C:\baseline-apps.json" -Raw | ConvertFrom-Json
+     $cur  = Get-AppState
+     $stage = "$env:TEMP\appcap"
+     Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+     New-Item -ItemType Directory -Force -Path "$stage\reg" | Out-Null
+     $skipPd = @("Package Cache", "Microsoft", "Windows", "USOPrivate", "USOShared", "SoftwareDistribution", "ssh", "Packages", "regid*")
+     $dirs = New-Object System.Collections.ArrayList
+     foreach ($n in (Get-New $cur.pf   $base.pf))   { [void]$dirs.Add("Program Files/$n") }
+     foreach ($n in (Get-New $cur.pf86 $base.pf86)) { [void]$dirs.Add("Program Files (x86)/$n") }
+     $skipTop = @("Windows*", "WindowsApps", "ModifiableWindowsApps", "Common Files", "Internet Explorer", "WindowsPowerShell", "Reference Assemblies", "MSBuild", "dotnet", "Microsoft Update Health Tools")
+     $newTop64 = @(Get-New $cur.pf   $base.pf)
+     $newTop86 = @(Get-New $cur.pf86 $base.pf86)
+     if ($null -ne $base.pf2) {
+      foreach ($n in (Get-New $cur.pf2 $base.pf2)) {
+       $t = ($n -split '/')[0]
+       if ($newTop64 -contains $t) { continue }
+       if ($skipTop | Where-Object { $t -like $_ }) { continue }
+       [void]$dirs.Add("Program Files/$n")
+      }
+     }
+     if ($null -ne $base.pf862) {
+      foreach ($n in (Get-New $cur.pf862 $base.pf862)) {
+       $t = ($n -split '/')[0]
+       if ($newTop86 -contains $t) { continue }
+       if ($skipTop | Where-Object { $t -like $_ }) { continue }
+       [void]$dirs.Add("Program Files (x86)/$n")
+      }
+     }
+     foreach ($n in (Get-New $cur.cf   $base.cf))   { [void]$dirs.Add("Program Files/Common Files/$n") }
+     foreach ($n in (Get-New $cur.cf86 $base.cf86)) { [void]$dirs.Add("Program Files (x86)/Common Files/$n") }
+     foreach ($n in (Get-New $cur.pd   $base.pd))   { if (-not ($skipPd | Where-Object { $n -like $_ })) { [void]$dirs.Add("ProgramData/$n") } }
+     foreach ($n in (Get-New $cur.sm   $base.sm))   { [void]$dirs.Add("ProgramData/Microsoft/Windows/Start Menu/Programs/$n") }
+     foreach ($n in (Get-New $cur.pub  $base.pub))  { [void]$dirs.Add("Users/Public/Desktop/$n") }
+     $skipCr = @("RDPData", "Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData", '$Recycle.Bin', "System Volume Information", "Recovery", "PerfLogs", "Documents and Settings", "hostedtoolcache", "Temp", "tmp")
+     foreach ($n in (Get-New $cur.cr $base.cr)) { if (-not ($skipCr -contains $n)) { [void]$dirs.Add($n) } }
+     $skipDd = @("a", "System Volume Information", '$RECYCLE.BIN', "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DATALOSS_WARNING_README.txt")
+     $ddirs = New-Object System.Collections.ArrayList
+     if (Test-Path "D:\") {
+      foreach ($n in (Get-New $cur.dd $base.dd)) { if (-not ($skipDd -contains $n)) { [void]$ddirs.Add($n) } }
+     }
+     $script:i = 0
+     function Export-Key($key) {
+      $script:i++
+      reg export $key "$stage\reg\k_$($script:i).reg" /y 2>&1 | Out-Null
+     }
+     $cvp   = "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion"
+     $cv32p = "HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion"
+     foreach ($n in (Get-New $cur.sw       $base.sw))       { Export-Key "HKLM\SOFTWARE\$n" }
+     foreach ($n in (Get-New $cur.sw32     $base.sw32))     { Export-Key "HKLM\SOFTWARE\WOW6432Node\$n" }
+     foreach ($n in (Get-New $cur.unin     $base.unin))     { Export-Key "$cvp\Uninstall\$n" }
+     foreach ($n in (Get-New $cur.unin32   $base.unin32))   { Export-Key "$cv32p\Uninstall\$n" }
+     foreach ($n in (Get-New $cur.apppaths $base.apppaths)) { Export-Key "$cvp\App Paths\$n" }
+     foreach ($n in (Get-New $cur.cls      $base.cls))      {
+      if ($n -like "AppX*" -or $n -eq "Local Settings" -or $n -eq "PackagedCom") { continue }
+      Export-Key "HKLM\SOFTWARE\Classes\$n"
+     }
+     $svcInfo = @()
+     foreach ($n in (Get-New $cur.svc $base.svc)) {
+      $s = Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
+      if ($s -and $s.PathName -and ($s.PathName -notmatch '(?i)\\Windows\\')) {
+       $svcInfo += [pscustomobject]@{ Name = $s.Name; DisplayName = $s.DisplayName; PathName = $s.PathName; StartMode = $s.StartMode }
+       Export-Key "HKLM\SYSTEM\CurrentControlSet\Services\$n"
+      }
+     }
+     ConvertTo-Json -InputObject @($svcInfo) | Set-Content "$stage\services.json"
+     $newPath = Get-New $cur.path $base.path
+     ConvertTo-Json -InputObject @($newPath) | Set-Content "$stage\path.json"
+     $envDiff = @{}
+     foreach ($k in $cur.mev.Keys) {
+      if ($k -eq "ChocolateyLastPathUpdate") { continue }
+      if ("$($base.mev.$k)" -ne "$($cur.mev[$k])") { $envDiff[$k] = $cur.mev[$k] }
+     }
+     $envDiff | ConvertTo-Json | Set-Content "$stage\env.json"
+     $sb = New-Object System.Text.StringBuilder
+     foreach ($d in $dirs) {
+      $m = Get-ChildItem -LiteralPath ("C:\" + ($d -replace '/', '\')) -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+      [void]$sb.Append("$d|$($m.Count)|$($m.Sum);")
+     }
+     foreach ($d in $ddirs) {
+      $m = Get-ChildItem -LiteralPath ("D:\" + $d) -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+      [void]$sb.Append("D:$d|$($m.Count)|$($m.Sum);")
+     }
+     foreach ($f in (Get-ChildItem $stage -Recurse -File | Sort-Object FullName)) {
+      [void]$sb.Append((Get-FileHash $f.FullName -Algorithm MD5).Hash)
+     }
+     $sha = [System.Security.Cryptography.SHA1]::Create()
+     $sig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString())))
+     if ((Test-Path "C:\apps-sig.txt") -and ((Get-Content "C:\apps-sig.txt" -Raw).Trim() -eq $sig)) {
+      Write-Host "App capture: koi naya change nahi, upload skip"
+      exit 0
+     }
+     $ff = "$env:TEMP\apps-files.tgz"
+     Remove-Item $ff -Force -ErrorAction SilentlyContinue
+     if ($dirs.Count -gt 0) {
+      & $tar -czf $ff -C "C:\" $dirs
+      if (Test-Path $ff) {
+       $mb = [math]::Round((Get-Item $ff).Length / 1MB)
+       if ($mb -gt 1900) { Write-Host "apps-files $mb MB hai, 2 GB limit ke paas, save skip" }
+       else {
+        gh release upload rdp-data $ff --repo $env:GITHUB_REPOSITORY --clobber
+        Write-Host "[$(Get-Date)] Installed apps files saved ($mb MB, $($dirs.Count) folders/items)"
+       }
+      }
+     } else {
+      Write-Host "Koi naya app folder nahi mila, purana saved apps-files.tgz waisa hi rakha (delete nahi kiya)"
+     }
+     $fd = "$env:TEMP\apps-files-d.tgz"
+     Remove-Item $fd -Force -ErrorAction SilentlyContinue
+     if ($ddirs.Count -gt 0) {
+      & $tar -czf $fd -C "D:\" $ddirs
+      if (Test-Path $fd) {
+       $mbd = [math]::Round((Get-Item $fd).Length / 1MB)
+       if ($mbd -gt 1900) { Write-Host "apps-files-d $mbd MB hai, 2 GB limit ke paas, save skip" }
+       else {
+        gh release upload rdp-data $fd --repo $env:GITHUB_REPOSITORY --clobber
+        Write-Host "[$(Get-Date)] D: drive files saved ($mbd MB, $($ddirs.Count) items)"
+       }
+      }
+     }
+     $fm = "$env:TEMP\apps-meta.tgz"
+     Remove-Item $fm -Force -ErrorAction SilentlyContinue
+     & $tar -czf $fm -C $stage .
+     if (Test-Path $fm) {
+      gh release upload rdp-data $fm --repo $env:GITHUB_REPOSITORY --clobber
+      Write-Host "[$(Get-Date)] Installed apps registry/services saved"
+     }
+     Set-Content -Path "C:\apps-sig.txt" -Value $sig -NoNewline
+     exit 0
+     '@ | Set-Content -Path "C:\save-apps.ps1"
+     . "C:\app-lib.ps1"
+     Get-AppState | ConvertTo-Json -Depth 4 -Compress | Set-Content "C:\baseline-apps.json"
+     Write-Host "App baseline le liya."
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-files.tgz --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\apps-files.tgz") {
+      & $tar -xzf "$env:TEMP\apps-files.tgz" -C "C:\"
+      Write-Host "Installed apps ki files restore ho gayin."
+     } else { Write-Host "Abhi tak koi captured app nahi hai." }
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-files-d.tgz --dir $env:TEMP --clobber 2>$null
+     if ((Test-Path "$env:TEMP\apps-files-d.tgz") -and (Test-Path "D:\")) {
+      & $tar -xzf "$env:TEMP\apps-files-d.tgz" -C "D:\"
+      Write-Host "D: drive ki files restore ho gayin."
+     }
+     gh release download rdp-data --repo $env:GITHUB_REPOSITORY --pattern apps-meta.tgz --dir $env:TEMP --clobber 2>$null
+     if (Test-Path "$env:TEMP\apps-meta.tgz") {
+      $m = "$env:TEMP\appmeta"
+      Remove-Item $m -Recurse -Force -ErrorAction SilentlyContinue
+      New-Item -ItemType Directory -Force -Path $m | Out-Null
+      & $tar -xzf "$env:TEMP\apps-meta.tgz" -C $m
+      $toStart = @()
+      if (Test-Path "$m\services.json") {
+       foreach ($s in @(Get-Content "$m\services.json" -Raw | ConvertFrom-Json)) {
+        if (-not $s.Name) { continue }
+        if (-not (Get-Service -Name $s.Name -ErrorAction SilentlyContinue)) {
+         $mode = switch ($s.StartMode) { "Auto" { "Automatic" } "Disabled" { "Disabled" } default { "Manual" } }
+         try { New-Service -Name $s.Name -BinaryPathName $s.PathName -DisplayName $s.DisplayName -StartupType $mode | Out-Null; Write-Host "Service bani: $($s.Name)" }
+         catch { Write-Host "Service banane me fail: $($s.Name) -> $_" }
+        }
+        if ($s.StartMode -eq "Auto") { $toStart += $s.Name }
+       }
+      }
+      foreach ($r in @(Get-ChildItem "$m\reg" -Filter "*.reg" -ErrorAction SilentlyContinue)) {
+       reg import $r.FullName 2>&1 | Out-Null
+      }
+      foreach ($n in $toStart) { try { Start-Service -Name $n -ErrorAction Stop } catch { Write-Host "Service start fail: $n" } }
+      if (Test-Path "$m\path.json") {
+       $np = @(Get-Content "$m\path.json" -Raw | ConvertFrom-Json)
+       $parts = @([Environment]::GetEnvironmentVariable("Path", "Machine") -split ';' | Where-Object { $_ })
+       foreach ($p in $np) { if ($p -and ($parts -notcontains $p)) { $parts += $p } }
+       [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "Machine")
+      }
+      if (Test-Path "$m\env.json") {
+       $ev = Get-Content "$m\env.json" -Raw | ConvertFrom-Json
+       if ($ev) { foreach ($p in $ev.PSObject.Properties) { [Environment]::SetEnvironmentVariable($p.Name, "$($p.Value)", "Machine") } }
+      }
+      Write-Host "Installed apps ka registry/services/PATH restore ho gaya."
+     }
+     Set-Content -Path "C:\apps-restored.flag" -Value "ok"
+     exit 0
+  - name: Shortcuts and Custom Startup Script
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     $desk = "C:\RDPData\Desktop"
+     New-Item -ItemType Directory -Force -Path $desk | Out-Null
+     $ws = New-Object -ComObject WScript.Shell
+     foreach ($d in $desk, "C:\Users\Public\Desktop") {
+      foreach ($pat in "Visual Studio Code*", "Antigravity*", "Codex*", "ChatGPT*", "Microsoft Edge*", "Firefox*", "R *", "RStudio*", "Unity Hub*", "Unity*", "Google Chrome*") {
+       Get-ChildItem $d -Filter "$pat.lnk" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      }
+     }
+     $c = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+     if (-not (Test-Path $c)) { $c = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" }
+     if (Test-Path $c) {
+      $lnk = $ws.CreateShortcut("$desk\Google Chrome.lnk")
+      $lnk.TargetPath = $c
+      $lnk.WorkingDirectory = Split-Path $c
+      $lnk.Save()
+      Write-Host "Google Chrome: shortcut ban gaya"
+     } else { Write-Host "Chrome exe nahi mila, shortcut skip" }
+     exit 0
+     '@ | Set-Content -Path "C:\make-shortcuts.ps1"
+     & "C:\make-shortcuts.ps1"
+     # custom hook: C:\RDPData\startup.ps1 har start par chalega (machine-wide settings yahan daalo)
+     if (Test-Path "C:\RDPData\startup.ps1") {
+      Write-Host "Running C:\RDPData\startup.ps1"
+      try { & "C:\RDPData\startup.ps1" } catch { Write-Host "startup.ps1 fail: $_" }
+     }
+     exit 0
+  - name: Establish Tailscale Connection
+    run: |
+     $ErrorActionPreference = "Continue"
+     $ts   = "$env:ProgramFiles\Tailscale\tailscale.exe"
+     $host_name = "akash-rdp"
+     . "C:\ts-auth.ps1"
+     function Get-TsIp {
+      try {
+       $st = (cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json
+       if ($st.BackendState -eq "Running" -and $st.TailscaleIPs) {
+        return @($st.TailscaleIPs | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' })[0]
+       }
+      } catch {}
+      return $null
+     }
+     function Get-TsState {
+      try { return ((cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json).BackendState } catch { return $null }
+     }
+     $tsIP = $null
+     # saved login ko 3 baar mauka: wait -> (Stopped ho to) up -> service restart
+     for ($attempt = 1; $attempt -le 3 -and -not $tsIP; $attempt++) {
+      for ($i = 0; $i -lt 30 -and -not $tsIP; $i++) {
+       $tsIP = Get-TsIp
+       if ($tsIP) { break }
+       $bs = Get-TsState
+       if ($bs -eq "NeedsLogin") { break }
+       Start-Sleep -Seconds 3
+      }
+      if ($tsIP) { break }
+      $bs = Get-TsState
+      Write-Host "Tailscale abhi tak Running nahi (state: $bs), self-heal try $attempt"
+      if ($bs -eq "NeedsLogin") { break }
+      if ($bs -eq "Stopped") {
+       Invoke-TsUp | Out-Null
+      } else {
+       Restart-Service -Name "Tailscale" -Force -ErrorAction SilentlyContinue
+       Start-Sleep -Seconds 8
+      }
+     }
+     # saved login expire/kharab ho gaya ho to TS_AUTHKEY (GitHub secret) se khud login, link ki zarurat nahi
+     if (-not $tsIP -and $env:TS_AUTHKEY) {
+      foreach ($rs in @($false, $true)) {
+       Write-Host "Saved login nahi chala, TS_AUTHKEY se auto-login try (reset=$rs)"
+       Invoke-TsAuth -Reset:$rs | Out-Null
+       for ($i = 0; $i -lt 20 -and -not $tsIP; $i++) {
+        $tsIP = Get-TsIp
+        if (-not $tsIP) { Start-Sleep -Seconds 3 }
+       }
+       if ($tsIP) { break }
+      }
+     }
+     if ($tsIP) {
+      Write-Host "Tailscale connect ho gaya. IP: $tsIP"
+     } else {
+      Write-Host "Saved login nahi chala, naya login link bana rahe hain..."
+      $out = "$env:TEMP\ts_out.txt"
+      $err = "$env:TEMP\ts_err.txt"
+      Remove-Item $out, $err -Force -ErrorAction SilentlyContinue
+      $p = Start-Process $ts -ArgumentList (@("up","--reset") + @(Get-TsBaseArgs)) `
+      -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+      $link = $null
+      $text = ""
+      for ($i = 0; $i -lt 60 -and -not $link; $i++) {
+       Start-Sleep -Seconds 2
+       $text = "$(Get-Content $out -Raw -ErrorAction SilentlyContinue)`n$(Get-Content $err -Raw -ErrorAction SilentlyContinue)"
+       if ($text -match 'https://login\.tailscale\.com/\S+') { $link = $Matches[0] }
+       elseif ($p.HasExited) { break }
+      }
+      if (-not $link) {
+       $tsIP = Get-TsIp
+       if (-not $tsIP) {
+        Write-Host "---- tailscale status ----"
+        & $ts status 2>&1 | Write-Host
+        Write-Host "---- tailscale output ----"
+        Write-Host $text
+        exit 1
+       }
+      } else {
+       Write-Host "`n=============================="
+       Write-Host " TAILSCALE LOGIN LINK (isse kholo):"
+       Write-Host " $link"
+       Write-Host "==============================`n"
+       for ($i = 0; $i -lt 120 -and -not $tsIP; $i++) {
+        Start-Sleep -Seconds 5
+        $tsIP = Get-TsIp
+       }
+      }
+      if (-not $tsIP) { Write-Host "Login nahi hua, Tailscale IP nahi mila"; exit 1 }
+     }
+     "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+     Start-Sleep -Seconds 2
+     if (Test-Path "C:\save-ts.ps1") { & "C:\save-ts.ps1" }
+     exit 0
+  - name: Sign Out Other Users (Another user is signed in hatao)
+    continue-on-error: true
+    run: |
+     $ErrorActionPreference = "Continue"
+     # autologon band taaki runneradmin dobara sign-in na ho
+     $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+     Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value "0" -ErrorAction SilentlyContinue
+     Remove-ItemProperty -Path $wl -Name DefaultPassword -ErrorAction SilentlyContinue
+     # akash RDP session ke liye multiple/ghost session issue se bachne ke liye
+     Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fSingleSessionPerUser -Value 1 -ErrorAction SilentlyContinue
+     function Sign-OutOthers {
+      $keep = @($env:RDP_USER, "akash")
+      $myId = (Get-Process -Id $PID).SessionId
+      $runnerIds = @(Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
+      $lines = @(cmd /c "quser 2>nul")
+      foreach ($l in $lines) {
+       if ($l -match '^\s*>?(\S+)\s+(?:([A-Za-z0-9#\-]+)\s+)?(\d+)\s+(Active|Disc)') {
+        $u = $Matches[1]; $id = [int]$Matches[3]
+        if ($keep -contains $u) { continue }
+        if ($id -eq $myId -or $runnerIds -contains $id) { Write-Host "session $id ($u) me runner chal raha hai, sign-out skip"; continue }
+        Write-Host "Sign out: $u (session $id)"
+        logoff $id 2>&1 | Out-Null
+       }
+      }
+     }
+     Sign-OutOthers
+     Start-Sleep -Seconds 3
+     Write-Host "Sessions ab:"
+     cmd /c "quser 2>nul"
+     exit 0
+  - name: Start Self-Heal Watchdog (background)
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+     $user = if ($env:RDP_USER) { $env:RDP_USER } else { "akash" }
+     . "C:\ts-auth.ps1"
+     function Log($m) {
+      if ((Test-Path "C:\watchdog.log") -and ((Get-Item "C:\watchdog.log").Length -gt 1MB)) { Remove-Item "C:\watchdog.log" -Force -ErrorAction SilentlyContinue }
+      "[$(Get-Date -Format s)] $m" | Add-Content "C:\watchdog.log"
+     }
+     function Test-Port {
+      try { $c = New-Object Net.Sockets.TcpClient; $r = $c.BeginConnect("127.0.0.1", 3389, $null, $null); $ok = $r.AsyncWaitHandle.WaitOne(2000); $c.Close(); return $ok } catch { return $false }
+     }
+     Log "watchdog started"
+     function Sign-OutOthers {
+      $keep = @($user, "akash")
+      $runnerIds = @(Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
+      $myId = (Get-Process -Id $PID).SessionId
+      foreach ($l in @(cmd /c "quser 2>nul")) {
+       if ($l -match '^\s*>?(\S+)\s+(?:([A-Za-z0-9#\-]+)\s+)?(\d+)\s+(Active|Disc)') {
+        $u = $Matches[1]; $id = [int]$Matches[3]
+        if ($keep -contains $u -or $id -eq $myId -or $runnerIds -contains $id) { continue }
+        logoff $id 2>&1 | Out-Null
+        Log "signed out other user: $u (session $id)"
+       }
+      }
+     }
+     $hogs = @("CompatTelRunner","mscorsvw","TiWorker","MusNotification","MoUsoCoreWorker","SearchIndexer","SearchProtocolHost","SearchFilterHost","MicrosoftEdgeUpdate","GoogleUpdate","OneDrive","ServerManager","wsqmcons","DismHost","MpCmdRun","smartscreen","WerFault","wermgr","defrag")
+     $cores = [Environment]::ProcessorCount
+     $prev = @{}
+     $tsOff = 0
+     $lastAuth = [datetime]::MinValue
+     while ($true) {
+      try {
+       $tsk = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+       if ((Get-ItemProperty $tsk -ErrorAction SilentlyContinue).fDenyTSConnections -ne 0) { Set-ItemProperty $tsk -Name fDenyTSConnections -Value 0 -Force; Log "fDenyTSConnections fixed" }
+       $t = Get-Service TermService -ErrorAction SilentlyContinue
+       if ($t -and $t.Status -ne "Running") { Start-Service TermService -ErrorAction SilentlyContinue; Log "TermService started" }
+       elseif (-not (Test-Port)) { Restart-Service TermService -Force -ErrorAction SilentlyContinue; Log "RDP port was down, TermService restarted" }
+       if (-not (Get-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue)) {
+        netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 | Out-Null
+        Log "firewall rule re-added"
+       }
+       $u = Get-LocalUser -Name $user -ErrorAction SilentlyContinue
+       if (-not $u) { Log "user $user missing (create step dobara chalana padega)" }
+       else {
+        if (-not $u.Enabled) { Enable-LocalUser -Name $user; Log "user enabled" }
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user -ErrorAction SilentlyContinue
+       }
+       $tsr = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+       if ((Get-ItemProperty $tsr -ErrorAction SilentlyContinue).fDisableAudioCapture -ne 0) { Set-ItemProperty $tsr -Name fDisableAudioCapture -Value 0 -Type DWord -ErrorAction SilentlyContinue; Log "mic redirection re-enabled" }
+       # logged-in users ke liye mic allow (HKCU level)
+       Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+        $ck = "Registry::HKEY_USERS\$($_.PSChildName)\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+        if (-not (Test-Path $ck)) { New-Item -Path $ck -Force | Out-Null }
+        if ((Get-ItemProperty $ck -ErrorAction SilentlyContinue).Value -ne "Allow") { Set-ItemProperty -Path $ck -Name Value -Value Allow -Type String -ErrorAction SilentlyContinue; Log "user mic consent set to Allow" }
+       }
+       $um = Get-Service UmRdpService -ErrorAction SilentlyContinue
+       if ($um -and $um.Status -ne "Running") { Start-Service UmRdpService -ErrorAction SilentlyContinue; Log "UmRdpService started" }
+       $a = Get-Service Audiosrv -ErrorAction SilentlyContinue
+       if ($a -and $a.Status -ne "Running") { Start-Service Audiosrv -ErrorAction SilentlyContinue; Log "Audiosrv started" }
+       $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+       if ($svc -and $svc.Status -ne "Running") { Start-Service Tailscale -ErrorAction SilentlyContinue; Log "Tailscale service started" }
+       elseif ($svc) {
+        $st = $null
+        try { $st = (cmd /c "`"$ts`" status --json 2>nul") | Out-String | ConvertFrom-Json } catch {}
+        if ($st -and $st.BackendState -eq "Stopped") { [void](Invoke-TsUp); Log "Tailscale up (was Stopped)" }
+        elseif ($st -and $st.BackendState -eq "NeedsLogin") {
+         if ($env:TS_AUTHKEY -and (((Get-Date) - $lastAuth).TotalSeconds -gt 180)) {
+          $lastAuth = Get-Date
+          Log "Tailscale NeedsLogin, TS_AUTHKEY se re-login"
+          [void](Invoke-TsAuth)
+         }
+        }
+        elseif ($st -and $st.BackendState -ne "Running") { Restart-Service Tailscale -Force -ErrorAction SilentlyContinue; Log "Tailscale restarted (state: $($st.BackendState))" }
+        elseif ($st) {
+         # Running dikh raha hai par control server se offline ho to restart
+         if ($st.Self -and $st.Self.Online -eq $false) { $tsOff++ } else { $tsOff = 0 }
+         if ($tsOff -ge 4) { $tsOff = 0; Restart-Service Tailscale -Force -ErrorAction SilentlyContinue; Log "Tailscale restarted (Self offline ~2 min)" }
+        }
+       }
+       Sign-OutOthers
+       $sp = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+       if (-not (Test-Path $sp)) { New-Item -Path $sp -Force | Out-Null }
+       Set-ItemProperty -Path $sp -Name runneradmin -Value 0 -Type DWord -ErrorAction SilentlyContinue
+       $mp = Get-MpPreference -ErrorAction SilentlyContinue
+       if ($mp -and -not $mp.DisableRealtimeMonitoring) { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue; Log "Defender real-time off again" }
+       # faltu CPU khane wale processes band
+       Get-Process -Name $hogs -ErrorAction SilentlyContinue | ForEach-Object { Log "killed hog: $($_.ProcessName)"; Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+       # runner ke apne processes halke chalein
+       Get-Process -Name "Runner.Worker","Runner.Listener","Provjobd" -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.PriorityClass -ne "BelowNormal") { $_.PriorityClass = "BelowNormal" } } catch {} }
+       # kaun zyada CPU kha raha hai, log me likho (15% se upar)
+       $now = @{}
+       foreach ($pr in (Get-Process -ErrorAction SilentlyContinue)) { try { $now[$pr.Id] = @($pr.ProcessName, [double]$pr.CPU) } catch {} }
+       foreach ($id in $now.Keys) {
+        if ($prev.ContainsKey($id)) {
+         $pct = (($now[$id][1] - $prev[$id][1]) / (30 * $cores)) * 100
+         if ($pct -ge 15) { Log ("HIGH CPU: {0} (pid {1}) {2:N0}%" -f $now[$id][0], $id, $pct) }
+        }
+       }
+       $prev = $now
+      } catch { Log "watchdog error: $_" }
+      Start-Sleep -Seconds 30
+     }
+     '@ | Set-Content -Path "C:\watchdog.ps1"
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\watchdog.ps1"
+     Write-Host "Watchdog background me shuru (log: C:\watchdog.log)"
+     exit 0
+  - name: Verify RDP Accessibility
+    run: |
+     Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+     $ok = $false
+     for ($i = 0; $i -lt 8 -and -not $ok; $i++) {
+      $ok = (Test-NetConnection -ComputerName 127.0.0.1 -Port 3389 -WarningAction SilentlyContinue).TcpTestSucceeded
+      if (-not $ok) {
+       Write-Host "RDP port down, auto-fix: TermService restart (try $($i+1))"
+       Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force -ErrorAction SilentlyContinue
+       Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+       Start-Sleep -Seconds 5
+      }
+     }
+     if (-not $ok) {
+      Write-Error "RDP port 3389 not listening"
+      exit 1
+     }
+     Write-Host "RDP port 3389 up!"
+  - name: Make Sure Chrome Is Installed (background)
+    continue-on-error: true
+    run: |
+     @'
+     $ErrorActionPreference = "Continue"
+     function Log($m) { "[$(Get-Date -Format T)] $m" | Add-Content "C:\bg-install.log" }
+     $c64 = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+     $c32 = "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+     if ((Test-Path $c64) -or (Test-Path $c32)) { Log "Chrome already present, skip" }
+     else {
+      Log "installing chrome"
+      choco install googlechrome -y --no-progress 2>&1 | Out-File "C:\bg-choco-chrome.log"
+      Log "chrome exit: $LASTEXITCODE"
+     }
+     & "C:\make-shortcuts.ps1" | Out-Null
+     Log "bg install done"
+     '@ | Set-Content -Path "C:\bg-install.ps1"
+     Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\bg-install.ps1"
+     Write-Host "Chrome check background me shuru, RDP ready hai."
+  - name: Maintain Connection
+    timeout-minutes: 345
+    run: |
+     Write-Host "`n=== RDP ACCESS ==="
+     Write-Host "Address: $env:TAILSCALE_IP"
+     Write-Host "Username: $env:RDP_USER"
+     Write-Host "Password: $env:RDP_PASS"
+     Write-Host "==================`n"
+     # save ka kaam (tar/compress) background me halka chale, RDP slow na ho
+     try { (Get-Process -Id $PID).PriorityClass = "BelowNormal" } catch {}
+     $n = 0
+     # 6 ghante ke hard limit se pehle khud nikal jao, taki Final Save normal chale
+     $deadline = [long]$env:JOB_START + (335 * 60)
+     if (-not $env:JOB_START) { $deadline = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + (320 * 60) }
+     while ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $deadline) {
+      Write-Host "[$(Get-Date)] RDP Active"
+      if (($n -lt 15) -and (Test-Path "C:\bg-install.log")) { Get-Content "C:\bg-install.log" -Tail 2 | ForEach-Object { Write-Host "  bg: $_" } }
+      Start-Sleep -Seconds 60
+      $n++
+      if (Test-Path "C:\RDPData\Desktop\save-now.txt") {
+       Remove-Item "C:\RDPData\Desktop\save-now.txt" -Force -ErrorAction SilentlyContinue
+       Write-Host "save-now.txt mila, abhi full save kar rahe hain"
+       if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+       & "C:\save-data.ps1"
+       if (Test-Path "C:\save-apps.ps1") { & "C:\save-apps.ps1" }
+      }
+      # chhota save (Tailscale login + taskbar) har 3 minute, upload sirf change hone par
+      if ($n % 3 -eq 0 -and (Test-Path "C:\save-quick.ps1")) { & "C:\save-quick.ps1" }
+      # bhari save deadline ke bilkul paas shuru nahi karte, wo kaam Final Save karega
+      $left = $deadline - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      if ($left -gt 600) {
+       if ($n % 10 -eq 0 -and (Test-Path "C:\save-apps.ps1")) { & "C:\save-apps.ps1" }
+       if ($n % 15 -eq 0) { & "C:\save-data.ps1" }
+      }
+     }
+     Write-Host "Time limit ke paas pahunch gaye, ab Final Save chalega, phir run khatam. Dobara chalane ke liye Run workflow dabao."
+     exit 0
+  - name: Final Save (cancel par bhi chalega)
+    if: always()
+    run: |
+     # sabse zaroori + chhota data (Tailscale login, taskbar) PEHLE, cancel par time kam milta hai
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     $names = "chrome","msedge","firefox","brave","opera","vivaldi","Code","Antigravity","Discord","DiscordPTB","DiscordCanary","Update","Telegram","Spotify","slack","notepad++","Unity Hub","Unity"
+     Get-Process -Name $names -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+     foreach ($n in $names) { taskkill /IM "$n.exe" 2>&1 | Out-Null }
+     Start-Sleep -Seconds 12
+     Get-Process -Name $names -ErrorAction SilentlyContinue | Stop-Process -Force
+     Start-Sleep -Seconds 2
+     if (Test-Path "C:\save-quick.ps1") { & "C:\save-quick.ps1" }
+     if (Test-Path "C:\save-data.ps1") { & "C:\save-data.ps1" }
+     if (Test-Path "C:\save-apps.ps1") { & "C:\save-apps.ps1" }
+     exit 0
